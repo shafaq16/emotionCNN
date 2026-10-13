@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+sdist/
+develop-eggs/
+.installed.cfg
+lib/
+lib64/
+*.so
+
+# Virtual environments
+venv/
+env/
+.env/
+.venv/
+ENV/
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+*.ipynb
+
+# Model files & checkpoints
+*.h5
+*.keras
+*.pt
+*.pth
+*.ckpt
+*.pb
+checkpoints/
+saved_models/
+runs/
+
+# Dataset / image data (large binary files)
+train/
+test/
+val/
+data/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Logs & outputs
+logs/
+*.log
+*.csv
+*.json
+results/
+outputs/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment variables
+.env
