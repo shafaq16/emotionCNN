@@ -1,227 +1,292 @@
-"""
-Classical 5-block CNN for 9-class emotion classification.
-
-Same stem and training setup as the CNN+VSSM(+quantum) models, but the
-SelectiveSSM1D core is replaced by a fifth conv block + dense head, so the
-three models can be compared directly in the paper:
-  1. classical CNN (this file)   2. CNN + VSSM   3. CNN + VSSM + quantum circuit
-
-Pipeline:
-  Image -> Blocks 1-4 (40/80/120/160) -> Block 5 (200) -> GAP
-        -> Dense(256) head -> softmax
-
-Requires: tensorflow >= 2.16, numpy, matplotlib
-"""
-
 import os
 import json
 import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
 import tensorflow as tf
-from tensorflow.keras import layers, regularizers, models
+from tensorflow.keras import layers, models, optimizers, callbacks
+from tensorflow.keras.applications import EfficientNetB0
+from sklearn.metrics import classification_report, confusion_matrix
+import pennylane as qml
 
-# ----------------------------------------------------------------------------
-# 0. Configuration
-# ----------------------------------------------------------------------------
-DATA_DIR = "train"            # folder containing the 9 emotion subfolders
-IMG_SIZE = (128, 128)
-INPUT_SHAPE = (128, 128, 3)
+# ==========================================
+# 1. CONFIGURATION & HYPERPARAMETERS
+# ==========================================
+# Set to "baseline" for classical CNN (45.32% test accuracy)
+# Options: "baseline", "hybrid", "quantum"
+MODEL_MODE = "baseline"
+DATA_DIR = "E_DATASET"
+
+IMG_SIZE = 224
 BATCH_SIZE = 32
-NUM_CLASSES = 9
+NUM_CLASSES = 8
 SEED = 42
-EPOCHS = 50
-LR = 5e-4
-WEIGHT_DECAY = 1e-4
-L2 = regularizers.l2(1e-4)
 
-RUN_NAME = "classical_cnn"
-CKPT_PATH = f"model/best_{RUN_NAME}.keras"
-RESULTS_DIR = f"results/{RUN_NAME}"
+# Phase 1: Train top head only (Frozen backbone)
+PHASE1_EPOCHS = 20
+PHASE1_LR = 1e-3
 
-tf.keras.utils.set_random_seed(SEED)
+# Phase 2: Fine-tune backbone
+PHASE2_EPOCHS = 30
+PHASE2_LR = 1e-4
 
-IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".gif")
+OUTPUT_DIR = f"results_transfer_{MODEL_MODE}"
+MODEL_SAVE_DIR = "model"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(MODEL_SAVE_DIR, exist_ok=True)
 
+tf.random.set_seed(SEED)
+np.random.seed(SEED)
 
-# ----------------------------------------------------------------------------
-# 1. Locate dataset root and build the tf.data pipeline
-# ----------------------------------------------------------------------------
-def find_dataset_root(base_dir):
-    """Return the directory that directly holds the 9 emotion class folders."""
-    for root, dirs, _ in os.walk(base_dir):
-        class_dirs = [
-            d for d in dirs
-            if any(f.lower().endswith(IMG_EXTS)
-                   for f in os.listdir(os.path.join(root, d)))
-        ]
-        if len(class_dirs) == NUM_CLASSES:
-            return root
-    raise RuntimeError(f"Could not find a folder with {NUM_CLASSES} class subdirectories in {base_dir}")
+# ==========================================
+# 2. QUANTUM CIRCUIT DEFINITION (PennyLane)
+# ==========================================
+N_QUBITS = 8
+N_LAYERS = 3  # 3 * 8 * 3 = 72 quantum parameters
 
+dev = qml.device("default.qubit", wires=N_QUBITS)
 
-def build_datasets(data_dir):
-    common = dict(
-        labels="inferred", label_mode="categorical",
-        image_size=IMG_SIZE, batch_size=BATCH_SIZE,
-        validation_split=0.5,        # 50/50 -> 4,000 train / 4,000 val
-        seed=SEED,                   # same seed in both calls => disjoint split
-    )
-    train_ds = tf.keras.utils.image_dataset_from_directory(data_dir, subset="training", **common)
-    held_out_ds = tf.keras.utils.image_dataset_from_directory(data_dir, subset="validation", **common)
+@qml.qnode(dev, interface="tf", diff_method="backprop")
+def quantum_circuit(inputs, weights):
+    qml.AngleEmbedding(inputs, wires=range(N_QUBITS), rotation="Y")
+    qml.StronglyEntanglingLayers(weights, wires=range(N_QUBITS))
+    return [qml.expval(qml.PauliZ(i)) for i in range(N_QUBITS)]
 
-    class_names = train_ds.class_names
-    print("Classes:", class_names)
-    assert len(class_names) == NUM_CLASSES, "Expected 9 classes"
+weight_shapes = {"weights": (N_LAYERS, N_QUBITS, 3)}
 
-    n_train = sum(int(x.shape[0]) for x, _ in train_ds)
-    n_held = sum(int(x.shape[0]) for x, _ in held_out_ds)
+# ==========================================
+# 3. DATA LOADING (Train: 3200 | Val: 800 | Test: 4000)
+# ==========================================
+def load_datasets(data_dir):
+    train_dir = os.path.join(data_dir, "train")
+    val_dir = os.path.join(data_dir, "val")
+    test_dir = os.path.join(data_dir, "test")
 
+    if os.path.exists(train_dir) and os.path.exists(val_dir) and os.path.exists(test_dir):
+        print(f"Loading pre-split data from '{data_dir}'...")
+        train_ds = tf.keras.utils.image_dataset_from_directory(
+            train_dir, image_size=(IMG_SIZE, IMG_SIZE), batch_size=BATCH_SIZE, shuffle=True, seed=SEED
+        )
+        val_ds = tf.keras.utils.image_dataset_from_directory(
+            val_dir, image_size=(IMG_SIZE, IMG_SIZE), batch_size=BATCH_SIZE, shuffle=False
+        )
+        test_ds = tf.keras.utils.image_dataset_from_directory(
+            test_dir, image_size=(IMG_SIZE, IMG_SIZE), batch_size=BATCH_SIZE, shuffle=False
+        )
+        class_names = train_ds.class_names
+    else:
+        print(f"Partitioning single folder '{data_dir}' into 40% Train / 10% Val / 50% Test...")
+        full_ds = tf.keras.utils.image_dataset_from_directory(
+            data_dir, image_size=(IMG_SIZE, IMG_SIZE), batch_size=BATCH_SIZE, shuffle=True, seed=SEED
+        )
+        class_names = full_ds.class_names
+        total_batches = len(full_ds)
+        
+        train_batches = int(0.40 * total_batches)  # 3,200 images
+        val_batches = int(0.10 * total_batches)    # 800 images
+        
+        train_ds = full_ds.take(train_batches)
+        remaining = full_ds.skip(train_batches)
+        val_ds = remaining.take(val_batches)
+        test_ds = remaining.skip(val_batches)      # 4,000 images
+
+    # Optimize data pipelines
     AUTOTUNE = tf.data.AUTOTUNE
-    train_ds = train_ds.cache().shuffle(buffer_size=1000).prefetch(AUTOTUNE)
+    train_ds = train_ds.prefetch(buffer_size=AUTOTUNE)
+    val_ds = val_ds.prefetch(buffer_size=AUTOTUNE)
+    test_ds = test_ds.prefetch(buffer_size=AUTOTUNE)
 
-    # The 50% held-out half is split into:
-    #   validation -> used for early stopping, LR reduction, checkpoint selection
-    #   test       -> never used for any decision; evaluated once at the end
-    held = held_out_ds.unbatch().cache()
-    for _ in held:          # one full pass freezes the cached order so take/skip stay disjoint
-        pass
-    n_val = n_held // 2
-    val_ds = held.take(n_val).batch(BATCH_SIZE).prefetch(AUTOTUNE)
-    test_ds = held.skip(n_val).batch(BATCH_SIZE).prefetch(AUTOTUNE)
-    print(f"Train: {n_train} | Validation: {n_val} | Test: {n_held - n_val}")
     return train_ds, val_ds, test_ds, class_names
 
+# ==========================================
+# 4. MODEL BUILDER
+# ==========================================
+def build_model(mode=MODEL_MODE):
+    inputs = layers.Input(shape=(IMG_SIZE, IMG_SIZE, 3), name="input_image")
 
-# ----------------------------------------------------------------------------
-# 2. Model: 5 conv blocks + dense head
-# ----------------------------------------------------------------------------
-def conv_block(x, filters, drop, names=(None, None)):
-    """2x (Conv -> ReLU -> BN) -> MaxPool -> SpatialDropout."""
-    for i in range(2):
-        x = layers.Conv2D(filters, (3, 3), padding="same",
-                          kernel_regularizer=L2, name=names[i])(x)
-        x = layers.Activation("relu")(x)
+    # EfficientNetB0 backbone (name="backbone" removed to prevent 403 download error)
+    backbone = EfficientNetB0(
+        include_top=False,
+        weights="imagenet",
+        input_shape=(IMG_SIZE, IMG_SIZE, 3),
+        pooling="avg"
+    )
+    backbone.trainable = False  # Start frozen for Phase 1
+
+    features = backbone(inputs)  # 1280 features
+
+    if mode == "baseline":
+        # Pure classical CNN head
+        x = layers.Dense(256, activation="relu", name="classical_dense")(features)
         x = layers.BatchNormalization()(x)
-    x = layers.MaxPooling2D(2, 2)(x)
-    return layers.SpatialDropout2D(drop)(x)
+        x = layers.Dropout(0.3, name="classical_dropout")(x)
+        outputs = layers.Dense(NUM_CLASSES, activation="softmax", name="output_softmax")(x)
 
+    elif mode == "quantum":
+        # Quantum bottleneck only
+        x_q = layers.Dense(N_QUBITS, activation="tanh", name="quantum_projection")(features)
+        qlayer = qml.qnn.KerasLayer(quantum_circuit, weight_shapes, output_dim=N_QUBITS, name="quantum_circuit")(x_q)
+        outputs = layers.Dense(NUM_CLASSES, activation="softmax", name="output_softmax")(qlayer)
 
-def build_model():
-    augmentation = tf.keras.Sequential([
-        layers.RandomFlip("horizontal"),
-        layers.RandomRotation(0.1),
-        layers.RandomZoom(0.1),
-        layers.RandomContrast(0.1),
-    ], name="augmentation")
+    elif mode == "hybrid":
+        # Classical branch
+        c_branch = layers.Dense(256, activation="relu", name="classical_dense")(features)
+        c_branch = layers.BatchNormalization()(c_branch)
+        c_branch = layers.Dropout(0.3, name="classical_dropout")(c_branch)
 
-    inputs = layers.Input(shape=INPUT_SHAPE)
-    x = augmentation(inputs)                    # active only during training
-    x = layers.Rescaling(1.0 / 255)(x)
+        # Quantum branch
+        q_in = layers.Dense(N_QUBITS, activation="tanh", name="quantum_projection")(features)
+        q_branch = qml.qnn.KerasLayer(quantum_circuit, weight_shapes, output_dim=N_QUBITS, name="quantum_circuit")(q_in)
 
-    x = conv_block(x, 40, 0.1)                                          # Block 1: 128 -> 64
-    x = conv_block(x, 80, 0.1)                                          # Block 2: 64  -> 32
-    x = conv_block(x, 120, 0.2)                                         # Block 3: 32  -> 16
-    x = conv_block(x, 160, 0.2, names=("layer6_conv", "layer7_conv"))   # Block 4: 16  -> 8
-    x = conv_block(x, 200, 0.3, names=("layer8_conv", "layer9_conv"))   # Block 5: 8   -> 4
+        # Concatenate classical + quantum paths
+        combined = layers.Concatenate(name="concatenate")([c_branch, q_branch])
+        outputs = layers.Dense(NUM_CLASSES, activation="softmax", name="output_softmax")(combined)
 
-    # Dense head (replaces the SelectiveSSM1D core)
-    x = layers.GlobalAveragePooling2D()(x)
-    x = layers.Dense(256, kernel_regularizer=L2)(x)
-    x = layers.Activation("relu")(x)
-    x = layers.BatchNormalization()(x)
-    x = layers.Dropout(0.5)(x)
-    outputs = layers.Dense(NUM_CLASSES, activation="softmax", kernel_regularizer=L2)(x)
+    else:
+        raise ValueError(f"Unknown MODEL_MODE: {mode}")
 
-    return models.Model(inputs, outputs, name="CNN_Classical")
+    model = models.Model(inputs=inputs, outputs=outputs, name=f"affectnet_{mode}")
+    return model, backbone
 
-
-# ----------------------------------------------------------------------------
-# 3. Evaluation artefacts for the paper
-# ----------------------------------------------------------------------------
-def save_results(history, model, val_ds, test_ds, class_names):
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-
-    # Training history
-    with open(f"{RESULTS_DIR}/history.json", "w") as f:
-        json.dump({k: [float(v) for v in vs] for k, vs in history.history.items()}, f, indent=2)
-
-    # Curves
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
-    ax[0].plot(history.history["accuracy"], label="train")
-    ax[0].plot(history.history["val_accuracy"], label="val")
-    ax[0].set_title("Accuracy"); ax[0].set_xlabel("Epoch"); ax[0].legend()
-    ax[1].plot(history.history["loss"], label="train")
-    ax[1].plot(history.history["val_loss"], label="val")
-    ax[1].set_title("Loss"); ax[1].set_xlabel("Epoch"); ax[1].legend()
-    fig.tight_layout(); fig.savefig(f"{RESULTS_DIR}/curves.png", dpi=200); plt.close(fig)
-
-    # Predictions on the TEST set with the best (restored) weights
-    y_true, y_pred = [], []
-    for xb, yb in test_ds:
-        y_true.append(np.argmax(yb.numpy(), axis=1))
-        y_pred.append(np.argmax(model.predict(xb, verbose=0), axis=1))
-    y_true, y_pred = np.concatenate(y_true), np.concatenate(y_pred)
-
-    cm = tf.math.confusion_matrix(y_true, y_pred, num_classes=NUM_CLASSES).numpy()
-    np.savetxt(f"{RESULTS_DIR}/confusion_matrix.csv", cm, fmt="%d", delimiter=",")
-
-    # Per-class precision / recall / F1
-    lines = [f"{'class':<14}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>10}"]
-    f1s = []
-    for i, name in enumerate(class_names):
-        tp = cm[i, i]
-        prec = tp / max(cm[:, i].sum(), 1)
-        rec = tp / max(cm[i, :].sum(), 1)
-        f1 = 2 * prec * rec / max(prec + rec, 1e-12)
-        f1s.append(f1)
-        lines.append(f"{name:<14}{prec:>10.4f}{rec:>10.4f}{f1:>10.4f}{cm[i].sum():>10d}")
-    acc = np.trace(cm) / cm.sum()
-    val_loss, val_acc = model.evaluate(val_ds, verbose=0)
-    lines.append(f"\nTest accuracy: {acc:.4f} | Test macro-F1: {np.mean(f1s):.4f}")
-    lines.append(f"Validation accuracy (used for model selection): {val_acc:.4f}")
-    report = "\n".join(lines)
-    print("\n" + report)
-    with open(f"{RESULTS_DIR}/report.txt", "w") as f:
-        f.write(report)
-    print(f"\nSaved results to {RESULTS_DIR}/")
-
-
-# ----------------------------------------------------------------------------
-# 4. Train
-# ----------------------------------------------------------------------------
+# ==========================================
+# 5. TRAINING & EVALUATION PIPELINE
+# ==========================================
 def main():
-    data_dir = find_dataset_root(DATA_DIR)
-    print("Dataset root:", data_dir)
-    train_ds, val_ds, test_ds, class_names = build_datasets(data_dir)
+    print(f"\n==========================================")
+    print(f"  MODEL MODE: {MODEL_MODE.upper()}")
+    print(f"==========================================\n")
 
-    model = build_model()
+    train_ds, val_ds, test_ds, class_names = load_datasets(DATA_DIR)
+    
+    # Save class names
+    with open(os.path.join(OUTPUT_DIR, "class_names.json"), "w") as f:
+        json.dump(class_names, f)
+
+    model, backbone = build_model(mode=MODEL_MODE)
     model.summary()
 
-    model.compile(
-        optimizer=tf.keras.optimizers.AdamW(learning_rate=LR, weight_decay=WEIGHT_DECAY),
-        loss=tf.keras.losses.CategoricalCrossentropy(label_smoothing=0.1),
-        metrics=["accuracy"],
-    )
+    # Track metrics across both phases
+    all_history = {"accuracy": [], "val_accuracy": [], "loss": [], "val_loss": [], "lr": []}
 
-    os.makedirs(os.path.dirname(CKPT_PATH), exist_ok=True)
-    callbacks = [
-        tf.keras.callbacks.EarlyStopping(
-            monitor="val_accuracy", mode="max", patience=10,
-            min_delta=0.001, restore_best_weights=True, verbose=1),
-        tf.keras.callbacks.ReduceLROnPlateau(
-            monitor="val_loss", mode="min", factor=0.5, patience=4,
-            min_delta=0.001, min_lr=1e-6, verbose=1),
-        tf.keras.callbacks.ModelCheckpoint(
-            CKPT_PATH, monitor="val_accuracy", mode="max",
-            save_best_only=True, verbose=1),
+    # Callbacks
+    cb_phase1 = [
+        callbacks.EarlyStopping(monitor="val_accuracy", patience=5, restore_best_weights=True, verbose=1),
+        callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=2, min_lr=1e-6, verbose=1)
     ]
 
-    history = model.fit(train_ds, validation_data=val_ds,
-                        epochs=EPOCHS, callbacks=callbacks)
-    save_results(history, model, val_ds, test_ds, class_names)
+    # --- Phase 1: Train Head Only ---
+    print("\n>>> Phase 1: Training Classification Head Only...")
+    model.compile(
+        optimizer=optimizers.Adam(learning_rate=PHASE1_LR),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"]
+    )
+    
+    h1 = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=PHASE1_EPOCHS,
+        callbacks=cb_phase1
+    )
 
+    for k in ["accuracy", "val_accuracy", "loss", "val_loss"]:
+        all_history[k].extend(h1.history[k])
+
+    # --- Phase 2: Fine-Tuning Backbone ---
+    print("\n>>> Phase 2: Fine-Tuning EfficientNetB0 Backbone...")
+    backbone.trainable = True
+
+    cb_phase2 = [
+        callbacks.EarlyStopping(monitor="val_accuracy", patience=5, restore_best_weights=True, verbose=1),
+        callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=2, min_lr=1e-7, verbose=1)
+    ]
+
+    model.compile(
+        optimizer=optimizers.Adam(learning_rate=PHASE2_LR),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"]
+    )
+
+    h2 = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=PHASE2_EPOCHS,
+        callbacks=cb_phase2
+    )
+
+    for k in ["accuracy", "val_accuracy", "loss", "val_loss"]:
+        all_history[k].extend(h2.history[k])
+
+    # Save training log to CSV
+    log_df = pd.DataFrame(all_history)
+    log_df.to_csv(os.path.join(OUTPUT_DIR, "training_log.csv"), index_label="epoch")
+
+    # Plot and save training curves
+    plt.figure(figsize=(12, 5))
+    plt.subplot(1, 2, 1)
+    plt.plot(all_history["accuracy"], label="Train Accuracy")
+    plt.plot(all_history["val_accuracy"], label="Val Accuracy")
+    plt.title("Accuracy vs Epochs")
+    plt.xlabel("Epoch")
+    plt.ylabel("Accuracy")
+    plt.legend()
+
+    plt.subplot(1, 2, 2)
+    plt.plot(all_history["loss"], label="Train Loss")
+    plt.plot(all_history["val_loss"], label="Val Loss")
+    plt.title("Loss vs Epochs")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "training_curves.png"))
+    plt.close()
+
+    # --- Test Set Evaluation (4,000 images) ---
+    print("\n>>> Running Final Evaluation on Test Set...")
+    y_true, y_pred = [], []
+
+    for images, labels in test_ds:
+        preds = model.predict(images, verbose=0)
+        y_true.extend(labels.numpy())
+        y_pred.extend(np.argmax(preds, axis=1))
+
+    y_true = np.array(y_true)
+    y_pred = np.array(y_pred)
+
+    test_acc = np.mean(y_true == y_pred)
+    print(f"\n==========================================")
+    print(f"Final Test Accuracy: {test_acc * 100:.2f}%")
+    print(f"==========================================\n")
+
+    report = classification_report(y_true, y_pred, target_names=class_names, digits=4)
+    print(report)
+
+    # Save report
+    with open(os.path.join(OUTPUT_DIR, "classification_report.txt"), "w") as f:
+        f.write(report)
+        f.write(f"\nFinal Test Accuracy: {test_acc * 100:.2f}%\n")
+
+    # Confusion matrix
+    cm = confusion_matrix(y_true, y_pred)
+    plt.figure(figsize=(8, 6))
+    plt.imshow(cm, interpolation="nearest", cmap=plt.cm.Blues)
+    plt.title(f"Confusion Matrix ({MODEL_MODE})")
+    plt.colorbar()
+    tick_marks = np.arange(len(class_names))
+    plt.xticks(tick_marks, class_names, rotation=45)
+    plt.yticks(tick_marks, class_names)
+    plt.xlabel("Predicted Label")
+    plt.ylabel("True Label")
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUTPUT_DIR, "confusion_matrix.png"))
+    plt.close()
+
+    # Save best model
+    save_path = os.path.join(MODEL_SAVE_DIR, f"qcnn_transfer_{MODEL_MODE}_best.keras")
+    model.save(save_path)
+    print(f"Best model saved to: {save_path}")
+    print(f"All evaluation plots and metrics saved to: '{OUTPUT_DIR}'")
 
 if __name__ == "__main__":
     main()
